@@ -59,3 +59,7 @@ The SDK **already contains OpenSubsonic** and Sparrow extensions. [Sparrow Playe
 | [Migration and evaluation](docs/migration.md) | What moves from Server, what stays compatible, delivery order, hardware benchmarks, and how to compare Sonic to Plex. |
 
 The product and hardware requirements are decisions. Module splits, endpoint names for new features, model choices, and ranking weights are proposals. The deciding evidence for those choices is how the station sounds over a long session and how it runs on a modest media server.
+
+## License
+
+Sparrow Sonic is licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`).
