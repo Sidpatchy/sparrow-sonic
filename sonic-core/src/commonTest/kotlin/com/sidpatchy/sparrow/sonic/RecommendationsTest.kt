@@ -276,6 +276,140 @@ class RecommendationsTest {
     }
 
     @Test
+    fun tasteProjectsSeparateLocalRegionsAndLeavesUnrelatedTracksNeutral() {
+        val catalog = listOf(
+            track("low", .0), track("high", 1.0), track("low neighbor", .03),
+            track("high neighbor", .97), track("midpoint", .5),
+            track("disliked").copy(genre = "Jazz"), track("related").copy(genre = "jazz"),
+            track("unrated genre").copy(genre = "Soul"), track("incompatible", 0.0, version = 2),
+            track("missing"), track("invalid", Double.NaN),
+        )
+        val likes = listOf(TrackTaste("low", 1.0, 1.0), TrackTaste("high", 1.0, 1.0))
+        val scores = TasteLearning.scores(catalog, likes + TrackTaste("disliked", -1.0, 1.0))
+        assertEquals(1.0, scores["low"])
+        assertTrue(scores.getValue("low neighbor") > 0)
+        assertTrue(scores.getValue("high neighbor") > 0)
+        assertTrue(scores.getValue("related") < 0)
+        for (id in listOf("midpoint", "unrated genre", "incompatible", "missing", "invalid")) {
+            assertEquals(0.0, scores[id] ?: 0.0)
+        }
+        val weak = TasteLearning.scores(catalog, listOf(TrackTaste("low", 1.0, .05)))
+        assertTrue(weak.getValue("low") < scores.getValue("low"))
+        assertTrue(weak.getValue("low neighbor") < scores.getValue("low neighbor"))
+        assertEquals(0.0, weak["high neighbor"] ?: 0.0)
+        val opposite = TasteLearning.scores(catalog, likes.map { it.copy(evidence = -it.evidence) })
+        assertEquals(-scores.getValue("low neighbor"), opposite["low neighbor"])
+        assertTrue(TasteLearning.scores(catalog, emptyList()).isEmpty())
+    }
+
+    @Test
+    fun invalidEvidenceAndMissingIdsCannotLeakIntoOtherScores() {
+        val catalog = listOf(track("one"), track("two"), track("three"))
+        val scores = TasteLearning.scores(catalog, listOf(
+            TrackTaste("outside", 1.0, 1.0), TrackTaste("one", 20.0, 5.0),
+            TrackTaste("one", Double.NaN, 1.0), TrackTaste("two", 1.0, Double.POSITIVE_INFINITY),
+            TrackTaste("three", 1.0, -1.0),
+        ))
+        assertEquals(mapOf("one" to 1.0), scores)
+    }
+
+    @Test
+    fun emptyOrUnmatchedTasteReproducesLegacyBatchesIncludingContinuation() {
+        val catalog = List(9) { track("$it", it / 9.0, starred = it == 5) }
+        for (seed in listOf(null, "4")) {
+            val legacy = Recommendations.startTunedRadio(catalog, seed, emptyList(), 3, 2, 1, Random(4))
+            val played = listOf(PlayedTrack(legacy.tracks.first().track.id, .08))
+            val continued = Recommendations.continueRadio(catalog, legacy.state, played, 3, Random(5))
+            for (taste in listOf(emptyMap(), mapOf("unknown" to .9, "1" to Double.NaN))) {
+                val first = Recommendations.startPersonalRadio(catalog, seed, emptyList(), 3, 2, 1, taste, Random(4))
+                assertEquals(legacy, first)
+                assertEquals(continued, Recommendations.continuePersonalRadio(catalog, first.state, played, 3, taste, Random(5)))
+            }
+        }
+    }
+
+    @Test
+    fun distinctPersonalProfilesBreakTiesButCannotDisplaceAnExplicitSeed() {
+        val catalog = listOf(track("seed", .5), track("a", .48), track("b", .52), track("far", 1.0))
+        for ((liked, disliked) in listOf("a" to "b", "b" to "a")) {
+            val taste = mapOf(liked to .8, disliked to -.8, "far" to 100.0)
+            val first = Recommendations.startPersonalRadio(catalog, "seed", emptyList(), 1, 0, 0, taste, Random(2))
+            assertEquals(liked, first.tracks.single().track.id)
+            val second = Recommendations.continuePersonalRadio(catalog, first.state, emptyList(), 1, taste, Random(2))
+            assertEquals(disliked, second.tracks.single().track.id)
+        }
+    }
+
+    @Test
+    fun seedlessCanStartInEitherKnownRegionAndStillDiscoverUnratedMusic() {
+        val catalog = listOf(track("low", .0), track("high", 1.0)) + List(80) { track("$it", .5) }
+        val taste = mapOf("low" to 1.0, "high" to 1.0)
+        val anchors = (0 until 100).map { seed ->
+            Recommendations.startPersonalRadio(catalog, null, emptyList(), 1, 0, 0, taste, Random(seed))
+                .tracks.single().track.id
+        }
+        assertTrue(anchors.count { it == "low" } > 15)
+        assertTrue(anchors.count { it == "high" } > 15)
+        assertTrue(anchors.count { it !in taste } in 5..45)
+    }
+
+    @Test
+    fun seedlessContinuationGivesTasteMoreRoomThanTheSameExplicitSeed() {
+        val seed = track("seed", .5)
+        val catalog = listOf(seed, track("close", .5), track("preferred", .6))
+        val taste = mapOf("preferred" to 1.0)
+        fun next(seedId: String?): String {
+            val first = Recommendations.startPersonalRadio(
+                listOf(seed), seedId, emptyList(), 1, 0, 0, taste, Random(0),
+            )
+            return Recommendations.continuePersonalRadio(catalog, first.state, emptyList(), 1, taste, Random(0))
+                .tracks.single().track.id
+        }
+        assertEquals("close", next("seed"))
+        assertEquals("preferred", next(null))
+    }
+
+    @Test
+    fun tasteCanBringAPlausibleMatchIntoTheShortlist() {
+        val seed = track("seed", .5)
+        val catalog = listOf(seed) + List(100) { track("$it", .5) } + track("preferred", .51)
+        val first = Recommendations.startPersonalRadio(
+            catalog, "seed", emptyList(), 1, 0, 0, mapOf("preferred" to 1.0), Random(0),
+        )
+        assertEquals("preferred", first.tracks.single().track.id)
+    }
+
+    @Test
+    fun freshSkipCanOutweighLifetimeTasteWithoutTreatingUnplayedEntriesAsSkips() {
+        val seed = track("seed", .5)
+        val catalog = listOf(seed, track("heard", .4), track("left", .4), track("right", .6))
+        val state = RadioState(seed, generatedIds = listOf("heard"), variety = 0)
+        val taste = mapOf("left" to 1.0, "right" to -1.0)
+        fun next(played: List<PlayedTrack>) = Recommendations.continuePersonalRadio(
+            catalog, state, played, 1, taste, Random(0),
+        ).tracks.single().track.id
+        assertEquals("left", next(emptyList()))
+        assertEquals("left", next(listOf(PlayedTrack("heard", 0.0))))
+        assertEquals("right", next(listOf(PlayedTrack("heard", .05))))
+        assertEquals("left", next(listOf(PlayedTrack("heard", .35))))
+    }
+
+    @Test
+    fun recentSubstantialReplayAddsMoreLocalGuidanceThanOneCompletion() {
+        val seed = track("anchor", 0.0)
+        val catalog = listOf(seed, track("heard", .65, closing = listOf(.5)),
+            track("near seed", .61, opening = listOf(.5)), track("like replay", .65, opening = listOf(.5)))
+        val state = RadioState(seed, generatedIds = listOf("heard"), variety = 0)
+        fun next(plays: List<PlayedTrack>) = Recommendations.continuePersonalRadio(
+            catalog, state, plays, 1, mapOf("near seed" to .15), Random(2),
+        ).tracks.single().track.id
+        val complete = PlayedTrack("heard")
+        assertEquals("near seed", next(listOf(complete)))
+        assertEquals("near seed", next(listOf(PlayedTrack("heard", .02), complete)))
+        assertEquals("like replay", next(listOf(complete, complete)))
+    }
+
+    @Test
     fun smartShufflePreservesPlayedPrefixAndEveryUpcomingOccurrence() {
         val played = track("played", 0.1)
         val current = track("current", 0.2)

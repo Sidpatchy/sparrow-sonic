@@ -66,6 +66,8 @@ suspend fun startStation(connector: SonicConnector): RadioBatch =
 
 The two existing KMP artifacts are `com.sidpatchy.sparrow:opensubsonic` and `com.sidpatchy.sparrow:sparrow-extensions`. The latter exports the former and wraps the **same connection**. The base player uses standard operations for normal browsing and playback, discovers extensions with `getOpenSubsonicExtensions`, and enables optional features such as editions when advertised. Preserve that model for Sonic. A proposed `sparrow-sonic-extensions` artifact would be part of **Sparrow SDK**, with no inference runtime; grouping the new APIs does not require moving or breaking existing SDK methods.
 
+`sparrow-extensions` includes `SonicClient`. On servers advertising `sparrowTasteProfile` v1, it can report listening events, inspect the authenticated listener's totals, and reset their learned evidence. Sparrow Server stores those events in its main database, combines them with dated listening history, and passes listener-specific summaries to the shared ranking core. Player queues undelivered reports under the originating account and retries with their original IDs. See [Learning from playback](radio.md#learning-from-playback) for the difference between a station suggestion and a play.
+
 ### Proposed discoverable extension families
 
 | Family (working name) | Operations it would expose |

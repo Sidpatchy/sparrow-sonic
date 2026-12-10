@@ -142,13 +142,20 @@ object Recommendations {
         context: List<PlayedTrack> = emptyList(),
         count: Int = 25,
         random: Random = Random.Default,
-    ): RadioBatch = radioBatch(tracks, seedId, context, count, random, RadioState(null))
+    ): RadioBatch = radioBatch(tracks, seedId, context, count, random, RadioState(null, seedless = seedId == null))
 
     fun startTunedRadio(tracks: List<AnalyzedTrack>, seedId: String?, context: List<PlayedTrack>,
                         count: Int, variety: Int, artistGap: Int, random: Random): RadioBatch {
+        return startPersonalRadio(tracks, seedId, context, count, variety, artistGap, emptyMap(), random)
+    }
+
+    fun startPersonalRadio(
+        tracks: List<AnalyzedTrack>, seedId: String?, played: List<PlayedTrack>, count: Int,
+        variety: Int, artistGap: Int, taste: Map<String, Double>, random: Random,
+    ): RadioBatch {
         require(variety in 0..2 && artistGap in 0..8)
-        return radioBatch(tracks, seedId, context, count, random,
-            RadioState(null, variety = variety, artistGap = artistGap))
+        return radioBatch(tracks, seedId, played, count, random,
+            RadioState(null, variety = variety, artistGap = artistGap, seedless = seedId == null), taste)
     }
 
     /**
@@ -165,6 +172,11 @@ object Recommendations {
         random: Random = Random.Default,
     ): RadioBatch = radioBatch(tracks, null, played, count, random, state)
 
+    fun continuePersonalRadio(
+        tracks: List<AnalyzedTrack>, state: RadioState, played: List<PlayedTrack>, count: Int,
+        taste: Map<String, Double>, random: Random,
+    ): RadioBatch = radioBatch(tracks, null, played, count, random, state, taste)
+
     private const val PLAYED_HISTORY = 128
     private const val GENERATED_HISTORY = 512
     private const val MAX_RADIO_BATCH = 500
@@ -177,13 +189,14 @@ object Recommendations {
         count: Int,
         random: Random,
         state: RadioState,
+        taste: Map<String, Double> = emptyMap(),
     ): RadioBatch {
-        val validPlays = newPlays.filter { it.fraction.isFinite() && it.fraction > 0.0 }
-            .map { it.copy(fraction = it.fraction.coerceAtMost(1.0)) }
-        val played = (state.played + validPlays).filter { it.fraction.isFinite() && it.fraction > 0.0 }
-            .takeLast(PLAYED_HISTORY)
-        val generatedIds = state.generatedIds.asReversed().distinct().take(GENERATED_HISTORY).asReversed()
-        val latestPlayedId = validPlays.lastOrNull { it.fraction >= 0.5 }?.id
+        val latestPlayedId = newPlays.lastOrNull { it.fraction.isFinite() && it.fraction >= 0.5 }?.id
+        val validPlays = newPlays.asReversed().asSequence().filter { it.fraction.isFinite() && it.fraction > 0.0 }
+            .take(PLAYED_HISTORY).map { if (it.fraction > 1.0) it.copy(fraction = 1.0) else it }.toList().asReversed()
+        val played = (validPlays.asReversed().asSequence() + state.played.asReversed().asSequence())
+            .filter { it.fraction.isFinite() && it.fraction > 0.0 }.take(PLAYED_HISTORY).toList().asReversed()
+        val generatedIds = state.generatedIds.asReversed().asSequence().distinct().take(GENERATED_HISTORY).toList().asReversed()
         val retainedState = state.copy(
             played = played,
             generatedIds = generatedIds,
@@ -205,7 +218,7 @@ object Recommendations {
         val substantiallyHeard = heard.filter { it.fraction >= 0.5 }
         val heardIds = played.map { it.id }.toSet()
         val anchor = storedAnchor ?: explicitSeed ?: substantiallyHeard.lastOrNull()?.track
-            ?: chooseAnchor(catalog.filter { it.track.id !in heardIds }.ifEmpty { catalog }, random)
+            ?: chooseAnchor(catalog.filter { it.track.id !in heardIds }.ifEmpty { catalog }, random, taste)
         val startsWithAnchor = state.anchor == null && explicitSeed == null && substantiallyHeard.isEmpty()
         val lastPlayedId = if (state.anchor == null) {
             latestPlayedId?.takeIf { it == anchor.track.id }
@@ -226,6 +239,16 @@ object Recommendations {
         val weights = frequency.mapValues { (_, n) -> 1.0 / sqrt(n.coerceAtLeast(1).toDouble()) }
         val totalWeight = weights.values.sum()
         val genreWeight = listOf(.24, .16, .08)[state.variety]
+        val observations = substantiallyHeard.filter { it.track.track.id != anchor.track.id }.takeLast(5)
+        val guidance = contextualGuidance(anchor, observations, appendAnchor = state.anchor == null)
+        val personal = taste.isNotEmpty() && catalog.any { taste.score(it) != 0.0 }
+        val feedback = if (personal && state.anchor != null && validPlays.isNotEmpty()) {
+            sessionFeedback(anchor, played, byId)
+        } else null
+        // An explicit seed is the user's current choice. Recent coherent listening or
+        // a fresh skip/replay further reduces how much their lifetime profile can steer it.
+        val tasteWeight = (if (state.seedless) .18 else .065) *
+            (1.0 - .8 * (if (feedback != null) 1.0 else guidance?.strength ?: 0.0))
         val anchorScores = catalog.associate { candidate ->
             val overlap = when {
                 seedGenres.isEmpty() || candidate.genre.isNullOrBlank() -> 0.0
@@ -234,7 +257,7 @@ object Recommendations {
             }
             val score = rankingDistance(anchor, candidate) - genreWeight * overlap -
                 (if (sameArtist(anchor, candidate)) .035 else 0.0)
-            candidate.track.id to score
+            candidate.track.id to if (personal) score - tasteWeight * taste.score(candidate) else score
         }
         // Rank the library against the seed once. Spend the more expensive transition and
         // listening-history comparisons on a neighbourhood sized for the requested variety.
@@ -248,12 +271,8 @@ object Recommendations {
         val recent = (heard.takeLast(8).map { it.track } + generatedIds.takeLast(8).mapNotNull { byId[it] })
             .asReversed().distinctBy { it.track.id }.take(8).asReversed().toMutableList()
         if (recent.isEmpty() || state.anchor == null && recent.last().track.id != previousTrack.track.id) recent += previousTrack
-        val observations = substantiallyHeard
-            .filter { it.track.track.id != anchor.track.id }
-            .takeLast(5)
-        val guidance = contextualGuidance(anchor, observations, appendAnchor = state.anchor == null)
         val generatedPositions = generatedIds.withIndex().associate { it.value to it.index }
-        val guidanceAge = if (latestPlayedId == null) generatedIds.size else 0
+        val guidanceAge = if (latestPlayedId == null && feedback == null) generatedIds.size else 0
         var previous = previousTrack
         var generated = 0
         while (result.size < batchSize && remaining.isNotEmpty()) {
@@ -277,7 +296,7 @@ object Recommendations {
                     0.20 * (it + 1.0) / generatedIds.size
                 } ?: 0.0
                 (0.76 - contextWeight) * anchorScore + 0.24 * transition +
-                    contextWeight * contextScore + energyPenalty +
+                    contextWeight * contextScore + energyPenalty + (feedback?.penalty(candidate) ?: 0.0) * decay +
                     repetitionPenalty(candidate, recent) + repeatPenalty - preference(candidate) * 0.035 +
                     random.nextDouble() * exploration
             }
@@ -349,7 +368,7 @@ object Recommendations {
         return distance(a.closing, b.opening)
     }
 
-    private fun artistKey(track: AnalyzedTrack): String? =
+    internal fun artistKey(track: AnalyzedTrack): String? =
         track.track.artistId?.takeIf(String::isNotBlank) ?: track.track.artist.takeIf(String::isNotBlank)
 
     private fun albumKey(track: AnalyzedTrack): String? =
@@ -378,7 +397,28 @@ object Recommendations {
         if (track.track.starred) 1.0 else
             ((track.track.rating?.takeUnless { it == 0 } ?: 3).coerceIn(1, 5) - 3) / 2.0
 
-    private fun chooseAnchor(catalog: List<AnalyzedTrack>, random: Random): AnalyzedTrack {
+    private fun Map<String, Double>.score(track: AnalyzedTrack): Double =
+        get(track.track.id)?.takeIf(Double::isFinite)?.coerceIn(-1.0, 1.0) ?: 0.0
+
+    private fun chooseAnchor(catalog: List<AnalyzedTrack>, random: Random, taste: Map<String, Double>): AnalyzedTrack {
+        if (taste.isNotEmpty() && catalog.any { taste.score(it) != 0.0 }) {
+            // Mix a draw across the playable library with one across positive evidence.
+            // Even a small known region can surface in a large catalog. Strong evidence
+            // gets up to 3/4 of the probability mass; the rest allows discovery.
+            fun base(track: AnalyzedTrack) =
+                (1.0 + preference(track)) * (1.0 + .8 * taste.score(track).coerceAtMost(0.0))
+            val baseMass = catalog.sumOf(::base)
+            val positiveMass = catalog.sumOf { taste.score(it).coerceAtLeast(0.0) }
+            val strongest = catalog.maxOf { taste.score(it).coerceAtLeast(0.0) }
+            val guidedMass = baseMass * 3.0 * strongest
+            var draw = random.nextDouble(baseMass + guidedMass)
+            for (track in catalog) {
+                draw -= base(track)
+                if (positiveMass > 0.0) draw -= guidedMass * (taste.score(track).coerceAtLeast(0.0) / positiveMass)
+                if (draw < 0.0) return track
+            }
+            return catalog.last()
+        }
         val favorites = catalog.filter { preference(it) > 0.0 }
         val pool = favorites.ifEmpty {
             catalog.filter { validAnalysis(it) && preference(it) >= 0.0 }
@@ -411,6 +451,30 @@ object Recommendations {
     }
 
     private data class Observation(val track: AnalyzedTrack, val fraction: Double)
+
+    private data class SessionFeedback(val track: AnalyzedTrack, val weight: Double) {
+        fun penalty(candidate: AnalyzedTrack): Double {
+            val distance = acousticDistance(track, candidate) ?: return 0.0
+            return weight * (1.0 - distance / .30).coerceAtLeast(0.0)
+        }
+    }
+
+    private fun sessionFeedback(
+        anchor: AnalyzedTrack, played: List<PlayedTrack>, byId: Map<String, AnalyzedTrack>,
+    ): SessionFeedback? {
+        val last = played.last()
+        val track = byId[last.id] ?: return null
+        val distance = acousticDistance(anchor, track) ?: return null
+        if (distance >= .85) return null
+        // A short nonzero play means "not now". Only repeated substantial listening
+        // supplies the opposite signal. Neither changes the listener's long-term taste.
+        val weight = when {
+            last.fraction < .20 -> .10 * (1.0 - last.fraction / .20)
+            last.fraction >= .85 && played.takeLast(8).dropLast(1).any { it.id == last.id && it.fraction >= .85 } -> -.10
+            else -> return null
+        }
+        return SessionFeedback(track, weight)
+    }
 
     private data class Guidance(
         val observations: List<Pair<AnalyzedTrack, Double>>,

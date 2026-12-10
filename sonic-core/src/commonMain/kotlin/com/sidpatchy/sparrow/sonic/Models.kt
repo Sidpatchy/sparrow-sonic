@@ -79,13 +79,15 @@ data class PlayedTrack(val id: String, val fraction: Double = 1.0)
  * the station started, if one is known.
  */
 @Serializable
-data class RadioState(
+data class RadioState @JvmOverloads constructor(
     val anchor: AnalyzedTrack?,
     val played: List<PlayedTrack> = emptyList(),
     val generatedIds: List<String> = emptyList(),
     val lastPlayedId: String? = null,
     val variety: Int = 1,
     val artistGap: Int = 0,
+    /** Older saved states have unknown origin and conservatively retain seeded weighting. */
+    val seedless: Boolean = false,
 )
 
 data class RadioBatch(val tracks: List<AnalyzedTrack>, val state: RadioState)

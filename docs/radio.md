@@ -34,6 +34,20 @@ In a long station, keep enough session history to notice the same artists, recor
 
 An explanation should describe the evidence that mattered, for example: “Its opener keeps the pulse of the last track, and you haven't played this album in a year.” Only give the second reason if there is dated evidence for it.
 
+## Learning from playback
+
+When Sparrow Server advertises `sparrowTasteProfile`, a player can report how a track was selected, how much was actually heard, and how playback ended. A tap on a track in **Back To** is evidence of a deliberate replay; other tracks displayed in that list are not evidence of anything. Report audible milliseconds rather than the playhead position: seeking to the end of a track isn't the same as hearing it. Use a stable event ID on retries so a lost response never grants a replay extra weight.
+
+The sequence that works for one evening and the listener's longer-term tastes are related but distinct. A skip after five seconds and a skip during the outro are different observations. Sustained listening is strong evidence for a station's direction, while an individual track the station happened to play deserves less credit than an explicitly selected replay. A region of the library with little feedback remains an opportunity for discovery, not a dislike. For seeded radio, listener evidence breaks ties among plausible matches; it doesn't replace the original seed or the recent session context.
+
+The account view reports observed event, track and session counts alongside total listening and radio time. These counters don't count a second play for the scrobble associated with the same observation. Older clients that only scrobble can still contribute a weaker signal through their dated listening history; the server cannot infer skips or distinguish deliberate replays from their scrobbles alone.
+
+In **Settings → Account → Listener profile**, the recording bars show the strongest positive signals from the last 180 days. Their length combines preference and confidence. The genre chart groups those signals across all available genre-tagged recordings, including recordings outside the displayed top six. Neither chart is a prediction of the next station queue: the seed and the current session still matter.
+
+The engine accepts precomputed, listener-specific evidence through `TasteLearning.scores`, `Recommendations.startPersonalRadio`, and `Recommendations.continuePersonalRadio`. Catalog analysis can be shared; the caller must supply evidence from just one listener. The ordinary radio API remains available to callers without playback data. Sparrow Server owns persistence, authentication, and reset; Sparrow SDK provides the reporting and profile calls. Resetting the learned profile preserves ratings, favorites, and listening history.
+
+Learning reuses stored descriptors. It scores related sounds against at most 32 representative recordings per request and doesn't decode audio on playback. In a development check with 30,000 synthetic analyzed tracks and 3,000 track summaries, the JVM computed listener scores in 0.18 seconds and ranked a 15-track seeded batch in another 0.68 seconds on one logical CPU with a 128 MiB heap. This measures in-memory ranking, not database time or listening quality.
+
 ## What each playback mode promises
 
 | Mode | Selection and ordering |

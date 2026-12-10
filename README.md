@@ -2,7 +2,7 @@
 
 Sparrow Sonic is the planned Kotlin Multiplatform (KMP) engine for music analysis and discovery in Sparrow. Its first product test is simple: **press Radio with no seed and enjoy four hours of music without tending a queue or maintaining a “liked music” playlist.** Its second is just as personal: press **Start Radio** during a track and hear a station that understands both that track and the music that led into it.
 
-**Status:** The standalone JVM implementation is the first working foundation. It indexes an OpenSubsonic music library locally, analyzes audio on the CPU, saves versioned results in SQLite, and generates similarity and radio recommendations. [Sparrow Server](https://github.com/Sidpatchy/sparrow-server) still contains its original analysis and endpoint implementations; embedding the new engine and adding the extended SDK APIs are subsequent integration work.
+**Status:** Standalone Sonic indexes an OpenSubsonic library, analyzes audio on the CPU, and saves versioned results in SQLite. [Sparrow Server](https://github.com/Sidpatchy/sparrow-server) also embeds the engine for analysis and radio. In that deployment, an enabled Sonic instance can personalize stations from the signed-in listener's [playback evidence](docs/radio.md#learning-from-playback). Standalone clients can use the recommendation core without sending listening events to a server.
 
 ## Run standalone
 
