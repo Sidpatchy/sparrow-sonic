@@ -144,6 +144,13 @@ object Recommendations {
         random: Random = Random.Default,
     ): RadioBatch = radioBatch(tracks, seedId, context, count, random, RadioState(null))
 
+    fun startTunedRadio(tracks: List<AnalyzedTrack>, seedId: String?, context: List<PlayedTrack>,
+                        count: Int, variety: Int, artistGap: Int, random: Random): RadioBatch {
+        require(variety in 0..2 && artistGap in 0..8)
+        return radioBatch(tracks, seedId, context, count, random,
+            RadioState(null, variety = variety, artistGap = artistGap))
+    }
+
     /**
      * Continue a station. Supply only new playback observations since the preceding call,
      * in chronological order. Generated but unplayed tracks need not be included; they
@@ -161,6 +168,7 @@ object Recommendations {
     private const val PLAYED_HISTORY = 128
     private const val GENERATED_HISTORY = 512
     private const val MAX_RADIO_BATCH = 500
+    private val genreSeparator = Regex("""[\s,;/&.+-]+""")
 
     private fun radioBatch(
         tracks: List<AnalyzedTrack>,
@@ -182,7 +190,8 @@ object Recommendations {
             lastPlayedId = if (state.anchor != null) latestPlayedId ?: state.lastPlayedId else null,
         )
         if (tracks.isEmpty()) return RadioBatch(emptyList(), retainedState)
-        val catalog = tracks.distinctBy { it.track.id }
+        val catalog = tracks.filter { it.track.rating != 1 || it.track.id == seedId }.distinctBy { it.track.id }
+        if (catalog.isEmpty()) return RadioBatch(emptyList(), retainedState)
         val byId = catalog.associateBy { it.track.id }
         val explicitSeed = seedId?.let { byId[it] ?: return RadioBatch(emptyList(), retainedState) }
         val storedAnchor = state.anchor?.let {
@@ -205,28 +214,59 @@ object Recommendations {
         val result = mutableListOf<AnalyzedTrack>()
         // The seed is already playing on the first call. On continuation it may eventually
         // play again, once fresh alternatives are exhausted (including a one-track library).
-        val remaining = catalog.filter { state.anchor != null || it.track.id != anchor.track.id }.toMutableList()
+        val batchSize = count.coerceAtMost(MAX_RADIO_BATCH)
+        val generatedSet = (generatedIds + anchor.track.id).toSet()
+        // A shared "psychedelic" credit is more informative than "pop" in a pop-heavy
+        // catalog. Learn that distinction from the listener's library rather than a genre list.
+        val genres = catalog.mapNotNull { it.genre }.distinct().associateWith {
+            it.lowercase().split(genreSeparator).filter(String::isNotBlank).toSet()
+        }
+        val seedGenres = genres[anchor.genre].orEmpty()
+        val frequency = seedGenres.associateWith { token -> catalog.count { token in genres[it.genre].orEmpty() } }
+        val weights = frequency.mapValues { (_, n) -> 1.0 / sqrt(n.coerceAtLeast(1).toDouble()) }
+        val totalWeight = weights.values.sum()
+        val genreWeight = listOf(.24, .16, .08)[state.variety]
+        val anchorScores = catalog.associate { candidate ->
+            val overlap = when {
+                seedGenres.isEmpty() || candidate.genre.isNullOrBlank() -> 0.0
+                anchor.genre.equals(candidate.genre, ignoreCase = true) -> 1.0
+                else -> genres[candidate.genre].orEmpty().sumOf { weights[it] ?: 0.0 } / totalWeight * .9
+            }
+            val score = rankingDistance(anchor, candidate) - genreWeight * overlap -
+                (if (sameArtist(anchor, candidate)) .035 else 0.0)
+            candidate.track.id to score
+        }
+        // Rank the library against the seed once. Spend the more expensive transition and
+        // listening-history comparisons on a neighbourhood sized for the requested variety.
+        val neighborhood = maxOf(64, batchSize * listOf(4, 12, 32)[state.variety])
+        val exploration = listOf(0.003, 0.015, 0.09)[state.variety]
+        val remaining = catalog.asSequence()
+            .filter { it.track.rating != 1 && (state.anchor != null || it.track.id != anchor.track.id) }
+            .sortedWith(compareBy({ it.track.id in generatedSet }, { it.track.id in heardIds }, { anchorScores[it.track.id] }))
+            .take(neighborhood).toMutableList()
         if (startsWithAnchor) result += anchor
-        val recent = (generatedIds.takeLast(7).mapNotNull { byId[it] } + heard.takeLast(7).map { it.track })
-            .asReversed().distinctBy { it.track.id }.take(7).asReversed().toMutableList()
-        if (recent.lastOrNull()?.track?.id != previousTrack.track.id) recent += previousTrack
+        val recent = (heard.takeLast(8).map { it.track } + generatedIds.takeLast(8).mapNotNull { byId[it] })
+            .asReversed().distinctBy { it.track.id }.take(8).asReversed().toMutableList()
+        if (recent.isEmpty() || state.anchor == null && recent.last().track.id != previousTrack.track.id) recent += previousTrack
         val observations = substantiallyHeard
             .filter { it.track.track.id != anchor.track.id }
             .takeLast(5)
         val guidance = contextualGuidance(anchor, observations, appendAnchor = state.anchor == null)
-        val generatedSet = (generatedIds + anchor.track.id).toSet()
         val generatedPositions = generatedIds.withIndex().associate { it.value to it.index }
         val guidanceAge = if (latestPlayedId == null) generatedIds.size else 0
         var previous = previousTrack
         var generated = 0
-        val batchSize = count.coerceAtMost(MAX_RADIO_BATCH)
         while (result.size < batchSize && remaining.isNotEmpty()) {
             val ungenerated = remaining.filter { it.track.id !in generatedSet }
             val pool = ungenerated.filter { it.track.id !in heardIds }
                 .ifEmpty { ungenerated.ifEmpty { remaining } }
             val decay = 1.0 / (1.0 + (guidanceAge + generated) * 0.65)
-            val next = pool.minBy { candidate ->
-                val anchorScore = rankingDistance(anchor, candidate)
+            val spaced = if (state.artistGap == 0) pool else {
+                val lastArtists = recent.takeLast(state.artistGap).mapNotNull(::artistKey).toSet()
+                pool.filter { artistKey(it) !in lastArtists }.ifEmpty { pool }
+            }
+            val next = spaced.minBy { candidate ->
+                val anchorScore = anchorScores.getValue(candidate.track.id)
                 val transition = transitionDistance(previous, candidate)
                 val contextScore = guidance?.distanceTo(candidate) ?: anchorScore
                 val contextWeight = (guidance?.strength ?: 0.0) * 0.32 * decay
@@ -239,7 +279,7 @@ object Recommendations {
                 (0.76 - contextWeight) * anchorScore + 0.24 * transition +
                     contextWeight * contextScore + energyPenalty +
                     repetitionPenalty(candidate, recent) + repeatPenalty - preference(candidate) * 0.035 +
-                    random.nextDouble() * 0.015
+                    random.nextDouble() * exploration
             }
             result += next
             remaining.remove(next)
@@ -250,7 +290,7 @@ object Recommendations {
         }
         val nextGeneratedIds = (generatedIds + result.map { it.track.id })
             .asReversed().distinct().take(GENERATED_HISTORY).asReversed().toList()
-        return RadioBatch(result, RadioState(anchor, played, nextGeneratedIds, lastPlayedId))
+        return RadioBatch(result, retainedState.copy(anchor = anchor, generatedIds = nextGeneratedIds, lastPlayedId = lastPlayedId))
     }
 
     /**

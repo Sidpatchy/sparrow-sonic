@@ -2,6 +2,7 @@ package com.sidpatchy.sparrow.sonic
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.Serializable
+import kotlin.jvm.JvmOverloads
 
 @Serializable
 data class CatalogTrack(
@@ -38,10 +39,11 @@ data class AudioAnalysis(
 )
 
 @Serializable
-data class AnalyzedTrack(
+data class AnalyzedTrack @JvmOverloads constructor(
     val track: CatalogTrack,
     val analysis: AudioAnalysis?,
     val audioKind: AudioKind? = null,
+    val genre: String? = null,
 )
 
 /** A source-scoped catalog and authorized access to its audio. */
@@ -82,6 +84,8 @@ data class RadioState(
     val played: List<PlayedTrack> = emptyList(),
     val generatedIds: List<String> = emptyList(),
     val lastPlayedId: String? = null,
+    val variety: Int = 1,
+    val artistGap: Int = 0,
 )
 
 data class RadioBatch(val tracks: List<AnalyzedTrack>, val state: RadioState)

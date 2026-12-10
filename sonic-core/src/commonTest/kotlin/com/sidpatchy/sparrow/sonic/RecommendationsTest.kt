@@ -3,6 +3,7 @@ package com.sidpatchy.sparrow.sonic
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -155,6 +156,23 @@ class RecommendationsTest {
         assertTrue(second.tracks.none { it in first.tracks || it == seed })
         assertEquals((first.tracks + second.tracks).map { it.track.id }, second.state.generatedIds)
         assertTrue(first.state.played.isEmpty())
+    }
+
+    @Test
+    fun tunedRadioUsesGenreAvoidsDislikesAndRetainsArtistSpacingAcrossBatches() {
+        val seed = track("seed", .5).copy(genre = "Psychedelic Pop")
+        val a = track("a", .51, artist = "A").copy(genre = "Psychedelic Pop")
+        val alternate = track("alternate", .55, artist = "A").copy(genre = "Psychedelic Pop")
+        val pop = track("pop", .5).copy(genre = "Power Pop")
+        val other = track("other", .5).copy(genre = "Soundtrack")
+        val dislike = a.copy(track = a.track.copy(id = "disliked", rating = 1))
+        val catalog = listOf(seed, a, alternate, pop, other, dislike)
+        val first = Recommendations.startTunedRadio(catalog, "seed", emptyList(), 1, 0, 2, Random(42))
+        assertEquals(listOf(a), first.tracks)
+        val next = Recommendations.continueRadio(catalog, first.state, count = 4, random = Random(42))
+        assertEquals(pop, next.tracks.first())
+        assertFalse(dislike in next.tracks)
+        assertTrue(next.tracks.indexOf(alternate) >= 2)
     }
 
     @Test
